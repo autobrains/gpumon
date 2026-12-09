@@ -31,6 +31,10 @@ A Lambda function acts as a fleet manager: it reads the `GPUMON` tag on every EC
 │                                                                       │
 │  Systemd timer (5 min post-boot, then hourly)                         │
 │    └── gpumon-update.sh  ──► git pull + docker compose up -d --build  │
+│                                                                       │
+│  earlyoom.service  ──► stops the biggest process when RAM is ~full    │
+│    └── gpumon-earlyoom-events.timer (1 min) ──► /tmp/gpumon-earlyoom  │
+│                         ──► hostmon.py DMs the owner (with backoff)   │
 └───────────────────────────────────────────────────────────────────────┘
 
        Lambda (scheduled, all regions)
@@ -53,7 +57,7 @@ $EDITOR /root/gpumon/.env
 sudo bash /root/gpumon/autoinstall.sh
 ```
 
-`autoinstall.sh` installs Docker, the NVIDIA Container Toolkit (GPU instances only), builds the image, starts the container, installs `halt_it.sh` to the host crontab, and registers a systemd timer for hourly auto-updates. Re-running it is safe — remove `/var/log/gpumon.finished` to force a full reinstall.
+`autoinstall.sh` installs Docker, the NVIDIA Container Toolkit (GPU instances only), builds the image, starts the container, installs `halt_it.sh` to the host crontab, installs and configures [earlyoom](#host-oom-guard--earlyoom) on the host, and registers a systemd timer for hourly auto-updates. Re-running it is safe — remove `/var/log/gpumon.finished` to force a full reinstall.
 
 ---
 
@@ -67,6 +71,7 @@ sudo bash /root/gpumon/autoinstall.sh
 | `Team` | No | e.g. `ML_TEAM` | CloudWatch dimension |
 | `Employee` | No | Name or `user@email.com` | Slack DM recipient for personal alerts |
 | `PAGE_EMPLOYEE` | No | `True` *(default)* / `False` | Set to `False` to suppress employee DMs |
+| `GPUMON_EARLYOOM` | No | `on` *(default)* / `off` | Host OOM guard. `off` stops + disables earlyoom on the box within an hour (next heal). Wins over `.env` |
 | `Name` | No | human-readable name | Used in Slack alert messages instead of instance ID |
 
 ### GPUMON tag state machine
@@ -113,7 +118,7 @@ sudo bash /root/gpumon/autoinstall.sh
 | `FAILED` | Progressive fix: step 1 = `git pull` + rebuild; step 2 = full reinstall |
 | `NOT_FIXED` | Skipped — requires manual investigation |
 | `MIGRATE` | Stop legacy processes/units, clone Docker branch, run `autoinstall.sh` |
-| `DELETE` | `docker compose down`, remove timer, crontab entry, and repo |
+| `DELETE` | `docker compose down`, remove timers (incl. the earlyoom event shipper), crontab entry, and repo. The earlyoom package/service is left in place as a safety net |
 | *(empty)* | Ignored |
 
 ---
@@ -153,9 +158,14 @@ Copy `.env.example` to `.env` in the repo directory before starting the containe
 | `GPUMON_SECRET_ID` | `AB/InstanceRole` | Secrets Manager secret for stop/terminate credentials |
 | `GPUMON_SECRET_REGION` | `eu-west-1` | Region where the stop-credential secret lives |
 | `DISK_ALERT_FREE_PCT` | `10` | DM employee when root disk free falls below this % |
-| `MEMORY_ALERT_USED_PCT` | `90` | DM employee when RAM usage exceeds this % |
+| `MEMORY_ALERT_USED_PCT` | *off* | Legacy instantaneous RAM-used DM — **off by default** (memory alerting moved to Buffet). Set a % (e.g. `90`) to re-enable it |
 | `ALERT_COOLDOWN_HOURS` | `12` | Minimum hours between repeat disk/memory DMs |
 | `SHUTDOWN_ALERT_COOLDOWN_HOURS` | `4` | Minimum hours between repeat idle-shutdown DMs |
+| `GPUMON_EARLYOOM` | `on` | `off` = don't run earlyoom on this box (the `GPUMON_EARLYOOM` EC2 tag wins if set). Read on the host by `ensure_earlyoom.sh` |
+| `GPUMON_EARLYOOM_ARGS` | *see below* | Replace the default earlyoom arguments for this box (no double quotes) |
+| `GPUMON_EARLYOOM_DM` | `on` | `off` = log earlyoom kills in the container log only, no owner DM |
+| `GPUMON_EARLYOOM_DM_BACKOFF_MINUTES` | `15,60,240` | Wait after the 1st, 2nd, 3rd+ earlyoom DM before the next summary DM |
+| `GPUMON_EARLYOOM_DM_RESET_HOURS` | `24` | Backoff resets after this long with no kills |
 
 ---
 
@@ -176,9 +186,10 @@ The `Employee` EC2 tag can be an email address (`user@company.com`) for exact lo
 |-------|-----------|---------|
 | Alarm pilot light ON (instance idle, will stop) | Employee DM | 4 h |
 | Disk free < `DISK_ALERT_FREE_PCT` | Employee DM | 12 h |
-| Memory used > `MEMORY_ALERT_USED_PCT` | Employee DM | 12 h |
+| earlyoom stopped a process (RAM nearly full) | Employee DM | first kill at once; then one summary per 15 min → 1 h → 4 h (capped), reset after 24 h without kills |
+| ~~Memory used > `MEMORY_ALERT_USED_PCT`~~ | — | **Off by default** — sustained memory pressure is now alerted by Buffet from the `Host Memory Used Percent` metric. Re-enable with `MEMORY_ALERT_USED_PCT=90` |
 
-Employee DMs are suppressed when `GPUMON_POLICY=SPOT` or `PAGE_EMPLOYEE=False`.
+Employee DMs are suppressed when `GPUMON_POLICY=SPOT` or `PAGE_EMPLOYEE=False` (for `SPOT`, the idle-shutdown DM; the host DMs — disk, earlyoom — follow `PAGE_EMPLOYEE` only).
 
 ---
 
@@ -220,6 +231,46 @@ Dimensions: `InstanceId`, `ImageId`, `InstanceType`, `InstanceTag`, `EmployeeTag
 | Host Top CPU Process Percent | Percent |
 
 `Host Top Memory Process Percent` includes a `TopMemoryProcessName` dimension; `Host Top CPU Process Percent` includes `TopCPUProcessName`. Dimensions also include `InstanceId`, `InstanceType`, `InstanceTag`, `EmployeeTag`.
+
+`Host Memory Used Percent` (dimensions `InstanceId`, `InstanceType`, `InstanceTag`, `EmployeeTag`; 60 s resolution) is the input to Buffet's sustained-memory-pressure alert — keep its name and dimensions stable.
+
+---
+
+## Host OOM guard — earlyoom
+
+**Why.** Most fleet boxes have no swap. When a job fills RAM, the kernel OOM killer often does *not* fire: the kernel keeps evicting page cache — including the code pages of `sshd` and the SSM agent — so disk reads pin at the EBS IOPS cap and the box locks up for tens of minutes. SSH and SSM stop answering, only a hard reboot recovers it, and the job is lost anyway. [earlyoom](https://github.com/rfjakob/earlyoom) watches `MemAvailable` from userspace and stops the biggest process *before* that point, so the box stays reachable.
+
+**How it gets installed.** `ensure_earlyoom.sh`, called from the always-refreshed part of `autoinstall.sh` (so every install, every Lambda refresh, every `gpumon-update` after a new commit) and again on each hourly `gpumon-update.sh` tick. It is idempotent (no apt call, no restart when nothing changed) and never fails the gpumon install:
+
+- Ubuntu/Debian: `apt-get install earlyoom` (Ubuntu 22.04 ships 1.6.2, 24.04 ships 1.7).
+- Amazon Linux / other RPM distros: installed only if a configured repo has the package (AL2023 has none; AL2 only via EPEL, which we don't add) — otherwise skipped with a log line.
+- A failed install is retried at most every 6 h.
+
+**Default config** (`/etc/default/earlyoom`, rewritten by gpumon):
+
+```
+EARLYOOM_ARGS="-r 3600 -m 4,2 --avoid '^(sshd.*|systemd.*|amazon-ssm-agen|ssm-agent-worke|ssm-session-wor|dockerd|containerd.*|snapd|cron|dbus-daemon|chronyd|nvidia-persiste)$' --prefer '^(python[0-9.]*|pt_main_thread|torchrun|jupyter.*|ipykernel.*)$'"
+```
+
+| Arg | Meaning |
+|-----|---------|
+| `-m 4,2` | SIGTERM the top process when available memory ≤ 4 % (≈ 2.6 GiB on a 64 GiB box), SIGKILL at ≤ 2 %. earlyoom only acts when *both* memory and swap are low; with **no swap** it counts free swap as 0 %, so the memory threshold alone triggers. Boxes with swap keep the default `-s 10`. |
+| `-r 3600` | One memory report per hour in the journal instead of one per second. |
+| `--avoid` | −300 badness for processes that keep the box reachable/monitored. Regexes match `/proc/PID/comm`, which is **truncated to 15 chars** (`amazon-ssm-agen`, `ssm-agent-worke`, …). |
+| `--prefer` | +300 badness for typical user workloads, so the job that ate the RAM is picked over a large daemon. |
+
+The gpumon container's own processes are plain `python3` and can't be told apart by `comm`, so both compose files set `oom_score_adj: -500` on the container instead.
+
+**Per-box knobs.**
+
+- Disable: EC2 tag `GPUMON_EARLYOOM=off` (or `GPUMON_EARLYOOM=off` in the repo `.env`). Takes effect on the next hourly `gpumon-update` tick: the service and event timer are stopped and disabled (package left installed). A manual `systemctl disable earlyoom` would be undone by the next heal — use the knob.
+- Different thresholds: `GPUMON_EARLYOOM_ARGS=...` in `.env`.
+
+**Owner DM on a kill.** earlyoom logs each kill to the journal. The `gpumon-earlyoom-events.timer` (every minute, runs as the unprivileged `gpumon` user in the `systemd-journal` group) copies those lines, from a persistent journal cursor, into `/tmp/gpumon-earlyoom/events.log`; `hostmon.py` drains that spool every 60 s and DMs the `Employee`:
+
+> earlyoom stopped *python3* (pid 4242, 56.8 GiB RSS) on *my-box* at 2026-12-09 14:02 UTC because RAM was nearly full (3.8% available), to keep the box reachable.
+
+Further kills are batched behind an escalating backoff (15 min → 1 h → 4 h, capped) into one summary ("3 more processes stopped since the last message: python3 ×2, jupyter-lab ×1"); the backoff resets after 24 h without kills. State lives under the `earlyoom` key of `/tmp/gpumon_alert_state.json`, so it survives container restarts, and kills that happen while the container is down wait in the spool and are reported when it comes back (events older than 24 h are dropped). The journal is used rather than earlyoom's `-N` hook because Ubuntu 22.04's earlyoom 1.6.2 has no `-N`, and the packaged unit's sandbox would hide the hook's output from the container anyway.
 
 ---
 
@@ -309,7 +360,11 @@ The `/tmp:/tmp` bind-mount means alert state (`gpumon_alert_state.json`) and log
 |------|---------|
 | `gpumon.py` | GPU metrics loop (pynvml → CloudWatch) |
 | `cpumon.py` | CPU-only metrics loop (psutil → CloudWatch) |
-| `hostmon.py` | Host disk/memory metrics + process top (psutil → CloudWatch) |
+| `hostmon.py` | Host disk/memory metrics + process top (psutil → CloudWatch); disk DM; earlyoom kill DMs |
+| `earlyoom_alerts.py` | Parses shipped earlyoom kill reports; DM backoff/summary state machine |
+| `ensure_earlyoom.sh` | Host: idempotent earlyoom install/config + event-shipper timer (called by `autoinstall.sh` / `gpumon-update.sh`) |
+| `earlyoom_events.sh` | Host: copies earlyoom kill lines from the journal to `/tmp/gpumon-earlyoom/` (systemd timer, every minute) |
+| `tests/` | pytest suite (`python3 -m pytest tests/`) |
 | `mon_utils.py` | Shared utilities: IMDS v2, tags, Slack, network stats, crontab, alerting |
 | `slack_dm.py` | Slack Bot DM client (user lookup, channel open, message send) |
 | `halt_it.sh` | Host crontab script: parses logs, stops/terminates idle instances |
@@ -345,6 +400,16 @@ docker logs gpumon-gpumon-1 -f
 # Force full reinstall
 sudo rm /var/log/gpumon.finished && sudo bash /root/gpumon/autoinstall.sh
 ```
+
+### Tests
+
+```bash
+pip install -r requirements-dev.txt   # pytest only; no AWS/Slack access needed
+python3 -m pytest tests/
+shellcheck ensure_earlyoom.sh earlyoom_events.sh
+```
+
+`tests/test_ensure_earlyoom.py` runs `ensure_earlyoom.sh` for real against stubbed `systemctl`/`apt-get`/`aws`, under a throwaway root.
 
 ### Branch strategy
 

@@ -99,7 +99,16 @@ Host-level metrics. Always runs as a background process alongside gpumon or cpum
 
 - Reports to `Host-metrics` CloudWatch namespace every 60 seconds.
 - Writes its own log (`HOSTMON_LOGS_*`) which `halt_it.sh` **never reads** — isolation is intentional.
-- Sends employee DMs for disk and memory alerts independently of the pilot light.
+- Sends employee DMs for low disk independently of the pilot light. The legacy RAM-used DM is off by default (Buffet alerts on sustained pressure from `Host Memory Used Percent`); `MEMORY_ALERT_USED_PCT` re-enables it.
+- Drains `/tmp/gpumon-earlyoom/events.log` (written by the host's `gpumon-earlyoom-events.timer`) every loop and DMs the owner when earlyoom stopped a process, via `earlyoom_alerts.py` (first kill at once, then escalating-backoff summaries).
+
+### `earlyoom_alerts.py`
+
+Pure-Python (stdlib) parser for earlyoom's journal lines (formats of 1.3 → 1.9) plus the DM backoff/summary state machine. State is kept under the `earlyoom` key of `/tmp/gpumon_alert_state.json` via `mon_utils.update_alert_state` (same lock as the other cooldowns). Unit-tested in `tests/`.
+
+### `ensure_earlyoom.sh` / `earlyoom_events.sh` (host)
+
+`ensure_earlyoom.sh` is run by `autoinstall.sh` (always-refreshed section) and by every hourly `gpumon-update.sh` tick. It resolves the `GPUMON_EARLYOOM` knob (EC2 tag > `.env` > on), installs the `earlyoom` package, writes `/etc/default/earlyoom` only when it differs, restarts only on change, and installs `gpumon-earlyoom-events.{service,timer}`. Never fails the install. `earlyoom_events.sh` (as `gpumon`, group `systemd-journal`) copies new kill lines from the journal (persistent cursor in `/var/lib/gpumon-earlyoom`) into the `/tmp` spool.
 
 ### `mon_utils.py`
 
@@ -171,7 +180,8 @@ hostmon.py
     │  60 s loop
     ├──► CloudWatch put_metric_data (Host-metrics namespace)
     ├──► /tmp/HOSTMON_LOGS_*
-    └──► Slack DM (disk/memory thresholds, 12 h cooldown each)
+    ├──► Slack DM (disk threshold, 12 h cooldown; memory DM off by default)
+    └──► Slack DM (earlyoom kills from /tmp/gpumon-earlyoom, escalating backoff)
 ```
 
 ---

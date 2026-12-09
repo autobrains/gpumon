@@ -14,7 +14,7 @@ WORKDIR /app
 COPY requirements.txt .
 RUN pip3 install --no-cache-dir -r requirements.txt
 
-COPY gpumon.py cpumon.py hostmon.py mon_utils.py slack_dm.py docker-entrypoint.sh ./
+COPY gpumon.py cpumon.py hostmon.py mon_utils.py earlyoom_alerts.py slack_dm.py docker-entrypoint.sh ./
 RUN chmod +x docker-entrypoint.sh
 
 HEALTHCHECK --interval=60s --timeout=10s --start-period=30s --retries=3 \

@@ -26,9 +26,10 @@ A scheduled AWS Lambda function sweeps every region, reads a single `GPUMON` EC2
 | **GPU monitoring** | Per-GPU utilisation, VRAM, power, temperature via NVML |
 | **CPU monitoring** | Per-core utilisation, network throughput |
 | **Host metrics** | Root disk free, RAM usage, top memory/CPU process |
+| **Host OOM guard** | earlyoom on every box stops the biggest process before a swapless box thrashes into a lockup; owner gets a DM (with backoff) |
 | **CloudWatch** | Three custom namespaces: `GPU-metrics-with-team-tag`, `CPU-metrics`, `Host-metrics` |
 | **Idle shutdown** | Alarm pilot light → 2 h hold → stop/terminate via Secrets Manager credentials |
-| **Slack DMs** | Employee paged on idle, low disk, high memory (per-alert cooldowns) |
+| **Slack DMs** | Employee paged on idle, low disk, earlyoom kills (per-alert cooldowns/backoff). Memory-pressure alerts live in Buffet |
 | **Lambda fleet manager** | Install, health-check, progressive fix, migration, delete — via EC2 tags |
 | **Auto-update** | Systemd timer: `git pull` + `docker compose up -d --build` on new commits |
 | **SPOT-aware** | `GPUMON_POLICY=SPOT` disables employee DMs; raises idle thresholds |
@@ -84,7 +85,8 @@ Alerts reach the right person automatically. The `Employee` EC2 tag (email or di
 |-------|------------|---------|
 | Instance idle, will stop in ~3 h | Employee DM | 4 h |
 | Disk < threshold | Employee DM | 12 h |
-| Memory > threshold | Employee DM | 12 h |
+| earlyoom stopped a process | Employee DM | first at once, then summaries 15 min → 1 h → 4 h |
+| Memory > threshold | *off by default* — moved to Buffet (`MEMORY_ALERT_USED_PCT` re-enables) | 12 h |
 
 ---
 

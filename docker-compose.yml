@@ -5,6 +5,11 @@ services:
     runtime: nvidia
     network_mode: host
     pid: host
+    # Keep the monitor alive under memory pressure: its processes are plain
+    # "python3" (indistinguishable from user jobs by comm), so earlyoom's
+    # --avoid regex cannot protect them; a lower oom_score does, for both
+    # earlyoom and the kernel OOM killer.
+    oom_score_adj: -500
     volumes:
       - /tmp:/tmp
     env_file:

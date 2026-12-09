@@ -9,18 +9,21 @@
 from __future__ import annotations
 
 import os
+import time
 from datetime import datetime
 from time import sleep
 
 import boto3
 import psutil
 
+import earlyoom_alerts
 from mon_utils import (
     build_slack_dm_client,
     cleanup_old_logs,
     fetch_instance_metadata,
     get_instance_tags,
     try_record_alert,
+    update_alert_state,
 )
 
 NAMESPACE = "Host-metrics"
@@ -28,6 +31,34 @@ TMP_FILE_PREFIX = "/tmp/HOSTMON_LOGS_"
 PUSH_INTERVAL = 60
 STORE_RESO = 60
 TAG_REFRESH_LOOPS = 10  # re-read instance tags every ~10 min
+
+_OFF_VALUES = {"", "0", "off", "false", "no", "none", "disabled"}
+
+
+def _env_flag(name: str, default: bool) -> bool:
+    raw = os.getenv(name)
+    if raw is None:
+        return default
+    return raw.strip().lower() not in _OFF_VALUES
+
+
+def _memory_alert_threshold() -> float | None:
+    """RAM-used % for the legacy memory DM, or None when disabled (the default).
+
+    Memory alerting moved to Buffet (sustained-pressure alert on the
+    "Host Memory Used Percent" metric published below, which is unchanged), and
+    earlyoom now stops runaway processes on the host. An instantaneous
+    threshold DM would duplicate Buffet's alert and cannot prevent a lockup, so
+    it is OFF unless MEMORY_ALERT_USED_PCT is set (e.g. 90, the old default).
+    """
+    raw = (os.getenv("MEMORY_ALERT_USED_PCT") or "").strip()
+    if raw.lower() in _OFF_VALUES:
+        return None
+    try:
+        return float(raw)
+    except ValueError:
+        print(f"hostmon: ignoring invalid MEMORY_ALERT_USED_PCT={raw!r} (memory DM stays off)")
+        return None
 
 
 def _top_process_by_memory() -> tuple[str, float]:
@@ -139,13 +170,21 @@ def main() -> None:
 
     # Alert thresholds from env (with defaults)
     disk_alert_free_pct  = float(os.getenv("DISK_ALERT_FREE_PCT",    "10"))
-    mem_alert_used_pct   = float(os.getenv("MEMORY_ALERT_USED_PCT",  "90"))
+    mem_alert_used_pct   = _memory_alert_threshold()   # None = memory DM off (default)
     alert_cooldown_hours = float(os.getenv("ALERT_COOLDOWN_HOURS",   "12"))
 
     # Slack DM client — None if secret not configured, unreachable, or PAGE_EMPLOYEE=false
     slack_secret_id     = os.getenv("GPUMON_SLACK_SECRET_ID", "IT/SLACK_BOT_TOKEN")
     slack_secret_region = os.getenv("GPUMON_SLACK_SECRET_REGION", os.getenv("GPUMON_SECRET_REGION", "eu-west-1"))
     dm_client = build_slack_dm_client(slack_secret_id, slack_secret_region) if page_employee else None
+
+    # earlyoom kill DMs (host earlyoom → /tmp spool → owner DM with backoff)
+    earlyoom_dm      = _env_flag("GPUMON_EARLYOOM_DM", True)
+    earlyoom_backoff = earlyoom_alerts.parse_backoff_minutes(os.getenv("GPUMON_EARLYOOM_DM_BACKOFF_MINUTES"))
+    try:
+        earlyoom_reset_sec = float(os.getenv("GPUMON_EARLYOOM_DM_RESET_HOURS", "24")) * 3600
+    except ValueError:
+        earlyoom_reset_sec = earlyoom_alerts.DEFAULT_RESET_HOURS * 3600
 
     dims = [
         {"Name": "InstanceId",   "Value": instance_id},
@@ -155,7 +194,9 @@ def main() -> None:
     ]
 
     print(f"hostmon started — instance {instance_id} ({instance_name}) region {region} "
-          f"team {team} page_employee={page_employee}")
+          f"team {team} page_employee={page_employee} "
+          f"memory_dm={'off' if mem_alert_used_pct is None else f'>{mem_alert_used_pct}%'} "
+          f"earlyoom_dm={earlyoom_dm}")
 
     loop_count = 0
     while True:
@@ -211,7 +252,8 @@ def main() -> None:
                         f"only {disk_free_pct:.1f}% free ({disk_free_gb} GB remaining).",
                     )
 
-                if mem_used_pct > mem_alert_used_pct and try_record_alert("memory_alert", alert_cooldown_hours):
+                if (mem_alert_used_pct is not None and mem_used_pct > mem_alert_used_pct
+                        and try_record_alert("memory_alert", alert_cooldown_hours)):
                     dm_client.send_dm(
                         emp_name,
                         f":warning: Memory pressure on *{instance_name}*: "
@@ -221,6 +263,21 @@ def main() -> None:
 
         except Exception as exc:
             print(f"hostmon iteration error: {exc}")
+
+        # ── earlyoom kill DMs — separate try so it can never break metrics ──
+        try:
+            _owner = emp_name   # bind for the closure (emp_name follows re-tags)
+            send = (lambda msg: dm_client.send_dm(_owner, msg)) if (dm_client and earlyoom_dm) else None
+            earlyoom_alerts.process_spool(
+                now=time.time(),
+                box=instance_name,
+                update_state=lambda fn: update_alert_state(earlyoom_alerts.STATE_KEY, fn),
+                send=send,
+                backoff_sec=earlyoom_backoff,
+                reset_after_sec=earlyoom_reset_sec,
+            )
+        except Exception as exc:
+            print(f"hostmon earlyoom error: {exc}")
 
         sleep(PUSH_INTERVAL)
 
