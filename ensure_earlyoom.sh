@@ -61,7 +61,11 @@ INSTALL_RETRY_MIN=360
 #          RAM is chosen over a large-but-innocent daemon.
 EARLYOOM_AVOID='^(sshd.*|systemd.*|amazon-ssm-agen|ssm-agent-worke|ssm-session-wor|dockerd|containerd.*|snapd|cron|dbus-daemon|chronyd|nvidia-persiste)$'
 EARLYOOM_PREFER='^(python[0-9.]*|pt_main_thread|torchrun|jupyter.*|ipykernel.*)$'
-DEFAULT_EARLYOOM_ARGS="-r 3600 -m 4,2 --avoid '${EARLYOOM_AVOID}' --prefer '${EARLYOOM_PREFER}'"
+# The regexes contain no whitespace, so they are passed UNQUOTED: systemd splits
+# $EARLYOOM_ARGS at whitespace, and no quote handling is relied on (with quotes, a
+# systemd that kept them literally would make both lists silently match nothing).
+# EnvironmentFile does no $-expansion, so the anchors are safe as-is.
+DEFAULT_EARLYOOM_ARGS="-r 3600 -m 4,2 --avoid ${EARLYOOM_AVOID} --prefer ${EARLYOOM_PREFER}"
 
 log() { echo "[earlyoom] $*"; }
 
