@@ -46,7 +46,7 @@ Set `GPUMON_POLICY = SUSPEND` on the instance. The restart backoff becomes 10 da
 
 ### Disable earlyoom (host OOM guard) on an instance
 
-Set the EC2 tag `GPUMON_EARLYOOM = off` (or add `GPUMON_EARLYOOM=off` to `/opt/gpumon/.env`). The next hourly `gpumon-update` tick stops and disables `earlyoom.service` and `gpumon-earlyoom-events.timer`; remove the tag (or set `on`) to bring it back. Don't just `systemctl disable earlyoom` — the next heal re-enables it. To keep earlyoom but silence its DMs, set `GPUMON_EARLYOOM_DM=off` in `.env`. Check it: `systemctl status earlyoom`, `journalctl -u earlyoom`, `cat /etc/default/earlyoom`.
+Set the EC2 tag `GPUMON_EARLYOOM = off` (or add `GPUMON_EARLYOOM=off` to `/opt/gpumon/.env`). The next hourly `gpumon-update` tick stops and disables `earlyoom.service` and `gpumon-earlyoom-events.timer`; remove the tag (or set `on`) to bring it back. Don't just `systemctl disable earlyoom` — the next heal re-enables it. To keep earlyoom but silence its DMs, set `GPUMON_EARLYOOM_DM=off` in `.env`. Check it: `systemctl status earlyoom`, `journalctl -u earlyoom`, `cat /etc/default/gpumon-earlyoom`, `systemctl cat earlyoom`.
 
 ### Disable employee DMs for an instance
 

@@ -108,7 +108,7 @@ Pure-Python (stdlib) parser for earlyoom's journal lines (formats of 1.3 → 1.9
 
 ### `ensure_earlyoom.sh` / `earlyoom_events.sh` (host)
 
-`ensure_earlyoom.sh` is run by `autoinstall.sh` (always-refreshed section) and by every hourly `gpumon-update.sh` tick. It resolves the `GPUMON_EARLYOOM` knob (EC2 tag > `.env` > on), installs the `earlyoom` package, writes `/etc/default/earlyoom` only when it differs, restarts only on change, and installs `gpumon-earlyoom-events.{service,timer}`. Never fails the install. `earlyoom_events.sh` (as `gpumon`, group `systemd-journal`) copies new kill lines from the journal (persistent cursor in `/var/lib/gpumon-earlyoom`) into the `/tmp` spool.
+`ensure_earlyoom.sh` is run by `autoinstall.sh` (always-refreshed section) and by every hourly `gpumon-update.sh` tick. It resolves the `GPUMON_EARLYOOM` knob (EC2 tag > `.env` > on), installs the `earlyoom` package, writes `/etc/default/gpumon-earlyoom` and the drop-in `earlyoom.service.d/gpumon.conf` (the package's `/etc/default/earlyoom` is never edited) only when they differ, restarts only on change, and installs `gpumon-earlyoom-events.{service,timer}`. Never fails the install. `earlyoom_events.sh` (as `gpumon`, group `systemd-journal`) copies new kill lines from the journal (persistent cursor in `/var/lib/gpumon-earlyoom`) into the `/tmp` spool.
 
 ### `mon_utils.py`
 

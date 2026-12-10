@@ -246,7 +246,7 @@ Dimensions: `InstanceId`, `ImageId`, `InstanceType`, `InstanceTag`, `EmployeeTag
 - Amazon Linux / other RPM distros: installed only if a configured repo has the package (AL2023 has none; AL2 only via EPEL, which we don't add) — otherwise skipped with a log line.
 - A failed install is retried at most every 6 h.
 
-**Default config** (`/etc/default/earlyoom`, rewritten by gpumon):
+**Default config** (`/etc/default/gpumon-earlyoom`, rewritten by gpumon and loaded by the drop-in `/etc/systemd/system/earlyoom.service.d/gpumon.conf` after the package's own `/etc/default/earlyoom`, which gpumon never edits — so package upgrades stay prompt-free):
 
 ```
 EARLYOOM_ARGS="-r 3600 -m 4,2 --avoid ^(sshd.*|systemd.*|amazon-ssm-agen|ssm-agent-worke|ssm-session-wor|dockerd|containerd.*|snapd|cron|dbus-daemon|chronyd|nvidia-persiste)$ --prefer ^(python[0-9.]*|pt_main_thread|torchrun|jupyter.*|ipykernel.*)$"

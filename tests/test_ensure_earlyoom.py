@@ -86,7 +86,7 @@ def host(tmp_path):
 
 def _earlyoom_args(root: Path) -> list[str]:
     """Split EARLYOOM_ARGS the way systemd's $VAR / sh would (quotes honoured)."""
-    text = (root / "etc/default/earlyoom").read_text()
+    text = (root / "etc/default/gpumon-earlyoom").read_text()
     m = re.search(r'^EARLYOOM_ARGS="(.*)"$', text, re.M)
     assert m, text
     return shlex.split(m.group(1))
@@ -101,6 +101,11 @@ def test_fresh_install_configures_and_starts(host):
     unit = (host.root / "etc/systemd/system/gpumon-earlyoom-events.service").read_text()
     assert "User=gpumon" in unit and "SupplementaryGroups=systemd-journal" in unit
     assert (host.root / "usr/local/sbin/gpumon-earlyoom-events.sh").exists()
+    # Args go in our own env file + a drop-in; the package conffile is untouched.
+    dropin = (host.root / "etc/systemd/system/earlyoom.service.d/gpumon.conf").read_text()
+    assert "[Service]" in dropin and "EnvironmentFile=-/etc/default/gpumon-earlyoom" in dropin
+    assert not (host.root / "etc/default/earlyoom").exists()
+    assert "systemctl daemon-reload" in calls
 
     args = _earlyoom_args(host.root)
     assert args[:4] == ["-r", "3600", "-m", "4,2"]
@@ -167,7 +172,7 @@ def test_install_failure_is_non_fatal_and_throttled(host):
     res, calls = host()
     assert res.returncode == 0
     assert "apt could not install earlyoom" in res.stdout
-    assert not (host.root / "etc/default/earlyoom").exists()
+    assert not (host.root / "etc/default/gpumon-earlyoom").exists()
     res, calls = host()
     assert res.returncode == 0
     assert "last attempt failed" in res.stdout

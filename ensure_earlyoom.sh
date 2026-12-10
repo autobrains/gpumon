@@ -12,7 +12,10 @@
 #   1. resolves the per-box on/off knob (EC2 tag GPUMON_EARLYOOM, then
 #      GPUMON_EARLYOOM in the repo .env, default ON);
 #   2. installs the earlyoom package if missing;
-#   3. writes /etc/default/earlyoom (EARLYOOM_ARGS) only when it differs;
+#   3. writes its args to /etc/default/gpumon-earlyoom plus a systemd drop-in
+#      (earlyoom.service.d/gpumon.conf) that loads that file after the package's
+#      /etc/default/earlyoom, so it wins — only when either differs. The package's
+#      own conffile is never edited, so package upgrades stay prompt-free;
 #   4. enables the service and restarts it only when the config changed;
 #   5. installs the gpumon-earlyoom-events timer, which copies earlyoom's kill
 #      reports from the host journal into /tmp/gpumon-earlyoom/ so hostmon (in
@@ -34,7 +37,9 @@ SVC_USER="${GPUMON_SVC_USER:-gpumon}"
 # Test hook only: prefix for every host path written below. Empty in production.
 ROOT="${GPUMON_EARLYOOM_TEST_ROOT:-}"
 
-EARLYOOM_DEFAULTS="${ROOT}/etc/default/earlyoom"
+EARLYOOM_ENV_HOST="/etc/default/gpumon-earlyoom"           # path baked into the drop-in
+EARLYOOM_ENV="${ROOT}${EARLYOOM_ENV_HOST}"
+EARLYOOM_DROPIN="${ROOT}/etc/systemd/system/earlyoom.service.d/gpumon.conf"
 EVENTS_SCRIPT_SRC="${REPO_DIR}/earlyoom_events.sh"
 EVENTS_SCRIPT="/usr/local/sbin/gpumon-earlyoom-events.sh"   # path baked into the unit
 EVENTS_UNIT="${ROOT}/etc/systemd/system/gpumon-earlyoom-events.service"
@@ -167,15 +172,22 @@ write_if_changed() {
 }
 
 configure_earlyoom() {
-    local args="$1" content
-    content="# Managed by gpumon (ensure_earlyoom.sh) — rewritten on every gpumon heal.
+    local args="$1" changed=1
+    mkdir -p "$(dirname "$EARLYOOM_ENV")" "$(dirname "$EARLYOOM_DROPIN")"
+    if write_if_changed "$EARLYOOM_ENV" "# Managed by gpumon (ensure_earlyoom.sh) — rewritten on every gpumon heal.
+# Loaded by earlyoom.service.d/gpumon.conf AFTER /etc/default/earlyoom, so it wins.
 # Per-box override: GPUMON_EARLYOOM_ARGS=... in ${ENV_FILE}
 # Disable: EC2 tag GPUMON_EARLYOOM=off, or GPUMON_EARLYOOM=off in ${ENV_FILE}
-EARLYOOM_ARGS=\"${args}\""
-    local changed=1
-    if write_if_changed "$EARLYOOM_DEFAULTS" "$content"; then
+EARLYOOM_ARGS=\"${args}\""; then
         changed=0
-        log "wrote ${EARLYOOM_DEFAULTS}: EARLYOOM_ARGS=\"${args}\""
+        log "wrote ${EARLYOOM_ENV}: EARLYOOM_ARGS=\"${args}\""
+    fi
+    # EnvironmentFile= is a list; files later in the list override earlier ones.
+    if write_if_changed "$EARLYOOM_DROPIN" "# Managed by gpumon (ensure_earlyoom.sh).
+[Service]
+EnvironmentFile=-${EARLYOOM_ENV_HOST}"; then
+        changed=0
+        systemctl daemon-reload
     fi
     systemctl enable earlyoom.service >/dev/null 2>&1 || log "WARN: could not enable earlyoom.service"
     if [ "$changed" -eq 0 ] || ! systemctl is-active --quiet earlyoom.service; then
