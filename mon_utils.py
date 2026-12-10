@@ -204,6 +204,36 @@ _ALERT_STATE_FILE = "/tmp/gpumon_alert_state.json"
 _ALERT_LOCK_FILE  = "/tmp/gpumon_alert_state.lock"
 
 
+def update_alert_state(key: str, fn: Any, default: Any = None) -> Any:
+    """Run ``fn(current_value) -> (new_value, result)`` on ``state[key]`` under
+    the shared alert-state lock, persist ``new_value`` atomically, and return
+    ``result``. ``new_value=None`` leaves the stored value untouched.
+
+    This is the one persistence mechanism for alert bookkeeping (simple
+    cooldown timestamps via try_record_alert, the earlyoom backoff state via
+    earlyoom_alerts.process_spool). Returns ``default`` on an I/O error.
+    """
+    try:
+        with open(_ALERT_LOCK_FILE, "w") as lock_fh:
+            fcntl.flock(lock_fh, fcntl.LOCK_EX)
+            try:
+                with open(_ALERT_STATE_FILE) as fh:
+                    state = json.load(fh)
+            except (FileNotFoundError, json.JSONDecodeError):
+                state = {}
+            new_value, result = fn(state.get(key))
+            if new_value is not None:
+                state[key] = new_value
+                tmp = _ALERT_STATE_FILE + ".tmp"
+                with open(tmp, "w") as fh:
+                    json.dump(state, fh)
+                os.replace(tmp, _ALERT_STATE_FILE)
+            return result
+    except OSError as exc:
+        print(f"update_alert_state({key}) error: {exc}")
+        return default
+
+
 def try_record_alert(key: str, cooldown_hours: float) -> bool:
     """Atomically check cooldown and record the alert if it should be sent.
 
@@ -211,29 +241,13 @@ def try_record_alert(key: str, cooldown_hours: float) -> bool:
     Holds an exclusive lock for the entire read-check-write sequence so
     concurrent gpumon and cpumon processes cannot both pass the cooldown check.
     """
-    try:
-        with open(_ALERT_LOCK_FILE, "w") as lock_fh:
-            fcntl.flock(lock_fh, fcntl.LOCK_EX)
-            # Read current state under lock
-            try:
-                with open(_ALERT_STATE_FILE) as fh:
-                    state = json.load(fh)
-            except (FileNotFoundError, json.JSONDecodeError):
-                state = {}
-            # Check cooldown
-            last_sent = state.get(key)
-            if last_sent is not None and time.time() - float(last_sent) <= cooldown_hours * 3600:
-                return False
-            # Record and write atomically
-            state[key] = time.time()
-            tmp = _ALERT_STATE_FILE + ".tmp"
-            with open(tmp, "w") as fh:
-                json.dump(state, fh)
-            os.replace(tmp, _ALERT_STATE_FILE)
-            return True
-    except OSError as exc:
-        print(f"try_record_alert error: {exc}")
-        return False
+    def _check(last_sent: Any) -> tuple[float | None, bool]:
+        now = time.time()
+        if last_sent is not None and now - float(last_sent) <= cooldown_hours * 3600:
+            return None, False
+        return now, True
+
+    return update_alert_state(key, _check, default=False)
 
 
 # ── Slack DM client factory ───────────────────────────────────────────────────

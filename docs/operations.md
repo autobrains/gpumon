@@ -44,6 +44,10 @@ This writes a timestamp file that suppresses `halt_it.sh` for 2 hours. The Alarm
 
 Set `GPUMON_POLICY = SUSPEND` on the instance. The restart backoff becomes 10 days, effectively preventing automatic shutdown for an extended period of inactivity.
 
+### Disable earlyoom (host OOM guard) on an instance
+
+Set the EC2 tag `GPUMON_EARLYOOM = off` (or add `GPUMON_EARLYOOM=off` to `/opt/gpumon/.env`). The next hourly `gpumon-update` tick stops and disables `earlyoom.service` and `gpumon-earlyoom-events.timer`; remove the tag (or set `on`) to bring it back. Don't just `systemctl disable earlyoom` — the next heal re-enables it. To keep earlyoom but silence its DMs, set `GPUMON_EARLYOOM_DM=off` in `.env`. Check it: `systemctl status earlyoom`, `journalctl -u earlyoom`, `cat /etc/default/gpumon-earlyoom`, `systemctl cat earlyoom`.
+
 ### Disable employee DMs for an instance
 
 Set `PAGE_EMPLOYEE = False`. The idle DM is suppressed. Useful for shared or unattended instances.
@@ -191,6 +195,11 @@ aws ec2 describe-tags \
 | `GPUMON_SECRET_ID` | `AB/InstanceRole` | SM secret for stop/terminate credentials |
 | `GPUMON_SECRET_REGION` | `eu-west-1` | Region of stop-credential secret |
 | `DISK_ALERT_FREE_PCT` | `10` | Alert threshold — disk free % |
-| `MEMORY_ALERT_USED_PCT` | `90` | Alert threshold — memory used % |
+| `MEMORY_ALERT_USED_PCT` | *off* | Legacy memory-used DM; off by default (Buffet alerts on memory). Set e.g. `90` to re-enable |
+| `GPUMON_EARLYOOM` | `on` | `off` disables earlyoom on the host (EC2 tag of the same name wins) |
+| `GPUMON_EARLYOOM_ARGS` | see README | Override earlyoom arguments |
+| `GPUMON_EARLYOOM_DM` | `on` | `off` = no owner DM on earlyoom kills |
+| `GPUMON_EARLYOOM_DM_BACKOFF_MINUTES` | `15,60,240` | Escalating wait between earlyoom summary DMs |
+| `GPUMON_EARLYOOM_DM_RESET_HOURS` | `24` | Backoff reset after this long with no kills |
 | `ALERT_COOLDOWN_HOURS` | `12` | Hours between disk/memory repeat DMs |
 | `SHUTDOWN_ALERT_COOLDOWN_HOURS` | `4` | Hours between idle-shutdown repeat DMs |
