@@ -175,17 +175,25 @@ def _fmt_rss(rss_mib: int | None) -> str:
     return f", {rss_mib / 1024:.1f} GiB RSS" if rss_mib >= 1024 else f", {rss_mib} MiB RSS"
 
 
+def _safe(name: str) -> str:
+    """A process name is user-controlled (any user can rename a process): escape
+    Slack's control characters and drop formatting marks, so it can't mention
+    @channel, inject a link, or break the message's own formatting."""
+    out = name.replace("&", "&amp;").replace("<", "&lt;").replace(">", "&gt;")
+    return "".join(c for c in out if c not in "*_~`") or "?"
+
+
 def _fmt_counts(by_name: dict[str, int]) -> str:
     items = sorted(by_name.items(), key=lambda kv: (-kv[1], kv[0]))
-    return ", ".join(f"{name} ×{n}" for name, n in items)
+    return ", ".join(f"{_safe(name)} ×{n}" for name, n in items)
 
 
 def first_kill_message(st: dict[str, Any], box: str) -> str:
     ev = KillEvent.from_dict(st["pending_first"])
     why = (f"because RAM was nearly full ({ev.avail_pct:.1f}% available)"
            if ev.avail_pct is not None else "because RAM was nearly full")
-    msg = (f":warning: earlyoom stopped *{ev.name}* (pid {ev.pid}{_fmt_rss(ev.rss_mib)}) "
-           f"on *{box}* at {_fmt_time(ev.ts)} {why}, to keep the box reachable.")
+    msg = (f":warning: earlyoom stopped *{_safe(ev.name)}* (pid {ev.pid}{_fmt_rss(ev.rss_mib)}) "
+           f"on *{_safe(box)}* at {_fmt_time(ev.ts)} {why}, to keep the box reachable.")
     others = dict(st["pending_by_name"])
     others[ev.name] = others.get(ev.name, 0) - 1
     others = {k: v for k, v in others.items() if v > 0}
@@ -201,8 +209,8 @@ def summary_message(st: dict[str, Any], box: str) -> str:
     n = st["pending_total"]
     last = KillEvent.from_dict(st["pending_last"])
     noun = "process" if n == 1 else "processes"
-    return (f":warning: earlyoom on *{box}*: {n} more {noun} stopped since the last message: "
-            f"{_fmt_counts(st['pending_by_name'])} (latest: {last.name} at {_fmt_time(last.ts)}). "
+    return (f":warning: earlyoom on *{_safe(box)}*: {n} more {noun} stopped since the last message: "
+            f"{_fmt_counts(st['pending_by_name'])} (latest: {_safe(last.name)} at {_fmt_time(last.ts)}). "
             f"RAM keeps running out; earlyoom stops the biggest process to keep the box reachable.")
 
 
@@ -266,37 +274,60 @@ def _trusted_spool_dir(st: os.stat_result) -> bool:
             and not st.st_mode & (stat.S_IWGRP | stat.S_IWOTH))
 
 
-def drain_spool(spool_dir: str = SPOOL_DIR) -> list[str]:
-    """Atomically take every line the host shipper has written so far.
+def drain_spool(spool_dir: str = SPOOL_DIR) -> tuple[list[str], Callable[[], None]]:
+    """Take every line the host shipper has written so far.
 
-    Holds the shipper's flock while reading + removing, so no line is lost or
-    read twice. The lock file is opened read-only and never created here: it
-    must stay owned by the host's gpumon user (see earlyoom_events.sh).
+    Returns ``(lines, commit)``. Lines move (under the shipper's flock, so none
+    is lost or read twice by the shipper) from events.log into events.draining,
+    which is only deleted by ``commit()`` — call it once the kills are recorded
+    in the alert state. If recording fails, the next tick reads them again
+    (record_events de-duplicates by pid, so a re-read never double-counts).
+    The lock file is opened read-only and never created here: it must stay
+    owned by the host's gpumon user (see earlyoom_events.sh).
     """
+    def _noop() -> None:
+        return None
+
     lock_path = os.path.join(spool_dir, "events.lock")
     log_path = os.path.join(spool_dir, "events.log")
+    draining = os.path.join(spool_dir, "events.draining")
     try:
         st = os.lstat(spool_dir)
     except FileNotFoundError:
-        return []   # shipper never ran: earlyoom disabled / not installed yet
+        return [], _noop   # shipper never ran: earlyoom disabled / not installed yet
     if not _trusted_spool_dir(st):
         print(f"earlyoom: ignoring {spool_dir} (not a system-owned, non-writable-by-others dir)")
-        return []
+        return [], _noop
     try:
         fd = os.open(lock_path, os.O_RDONLY)
     except FileNotFoundError:
-        return []
+        return [], _noop
     try:
         fcntl.flock(fd, fcntl.LOCK_EX)
-        try:
-            with open(log_path, encoding="utf-8", errors="replace") as fh:
-                lines = fh.readlines()
-        except FileNotFoundError:
-            return []
-        os.remove(log_path)
-        return lines
+        lines: list[str] = []
+        for path in (draining, log_path):
+            try:
+                with open(path, encoding="utf-8", errors="replace") as fh:
+                    lines.extend(fh.readlines())
+            except FileNotFoundError:
+                pass
+        if os.path.exists(log_path):
+            if os.path.exists(draining):
+                with open(draining, "w", encoding="utf-8") as fh:
+                    fh.writelines(lines)
+                os.remove(log_path)
+            else:
+                os.rename(log_path, draining)
     finally:
         os.close(fd)
+
+    def commit() -> None:
+        try:
+            os.remove(draining)
+        except FileNotFoundError:
+            pass
+
+    return lines, (commit if lines else _noop)
 
 
 def process_spool(
@@ -314,22 +345,37 @@ def process_spool(
     under the shared alert-state lock and return ``result``. With ``send=None``
     (DMs off) kills are only logged. Returns the newly drained events.
     """
-    events = parse_journal_lines(drain_spool(spool_dir))
+    lines, commit = drain_spool(spool_dir)
+    events = parse_journal_lines(lines)
     for ev in events:
         print(f"earlyoom: {ev.signal} -> {ev.name} pid={ev.pid} rss_mib={ev.rss_mib} "
               f"avail_pct={ev.avail_pct} at {_fmt_time(ev.ts)}")
     if send is None:
+        commit()
         return events
 
-    def _apply(old: dict[str, Any] | None) -> tuple[dict[str, Any], None]:
+    def _apply(old: dict[str, Any] | None) -> tuple[dict[str, Any], tuple[bool, str | None]]:
         recorded = record_events(old, events, now, reset_after_sec=reset_after_sec)
         msg, after = next_message(recorded, now, box, backoff_sec, reset_after_sec)
-        # Like the disk alert (try_record_alert), a failed send still consumes
-        # the slot: retrying every tick against an unknown Employee tag or a
-        # Slack outage would just hammer the API.
-        if msg is not None and not send(msg):
-            print("earlyoom: owner DM could not be delivered")
-        return after, None
+        return after, (True, msg)
 
-    update_state(_apply)
+    # The state (kills recorded, DM slot taken) is saved BEFORE the Slack call,
+    # which runs outside the shared alert-state lock so a slow Slack can't stall
+    # the other alert paths. Like the disk alert, a failed send still consumes
+    # the slot: retrying every tick against an unknown Employee tag or a Slack
+    # outage would just hammer the API.
+    saved = update_state(_apply)
+    if not saved:
+        print("earlyoom: alert state not saved — kills kept for the next tick")
+        return events
+    commit()
+    _, msg = saved
+    if msg is not None:
+        try:
+            ok = send(msg)
+        except Exception as exc:  # noqa: BLE001 — network errors etc.: never lose the tick
+            print(f"earlyoom: owner DM failed: {exc}")
+            ok = False
+        if not ok:
+            print("earlyoom: owner DM could not be delivered")
     return events

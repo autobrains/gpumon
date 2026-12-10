@@ -252,6 +252,8 @@ Dimensions: `InstanceId`, `ImageId`, `InstanceType`, `InstanceTag`, `EmployeeTag
 EARLYOOM_ARGS="-r 3600 -m 4,2 --avoid ^(sshd.*|systemd.*|amazon-ssm-agen|ssm-agent-worke|ssm-session-wor|dockerd|containerd.*|snapd|cron|dbus-daemon|chronyd|nvidia-persiste)$ --prefer ^(python[0-9.]*|pt_main_thread|torchrun|jupyter.*|ipykernel.*)$"
 ```
 
+gpumon's drop-in wins over any hand-edited `/etc/default/earlyoom`: to keep your own settings on a box, put them in `GPUMON_EARLYOOM_ARGS` (no double quotes or backslashes; such a value is refused) or turn the guard off with `GPUMON_EARLYOOM=off`.
+
 The regexes are deliberately unquoted: they contain no whitespace, so systemd's split of `$EARLYOOM_ARGS` passes each one intact without relying on its quote handling. Keep any `GPUMON_EARLYOOM_ARGS` override free of spaces inside a regex for the same reason.
 
 | Arg | Meaning |

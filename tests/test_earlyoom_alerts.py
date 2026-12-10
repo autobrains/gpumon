@@ -234,25 +234,51 @@ class TestSpool:
         d = str(tmp_path / "s")
         _write_spool(d, ["x"])
         os.chmod(d, 0o777)                                         # world-writable
-        assert ea.drain_spool(d) == []
+        assert ea.drain_spool(d)[0] == []
         os.chmod(d, 0o755)
         monkeypatch.setattr(ea, "SYSTEM_UID_MAX", os.getuid())     # owned by a "regular" user
-        assert ea.drain_spool(d) == []
+        assert ea.drain_spool(d)[0] == []
         monkeypatch.setattr(ea, "SYSTEM_UID_MAX", os.getuid() + 1)
-        assert ea.drain_spool(d) == ["x\n"]
+        assert ea.drain_spool(d)[0] == ["x\n"]
 
     def test_missing_dir_or_lock_is_empty(self, tmp_path):
-        assert ea.drain_spool(str(tmp_path / "nope")) == []
+        assert ea.drain_spool(str(tmp_path / "nope"))[0] == []
         os.makedirs(tmp_path / "d")
         (tmp_path / "d" / "events.log").write_text("x\n")
-        assert ea.drain_spool(str(tmp_path / "d")) == []          # no lock → shipper never ran
+        assert ea.drain_spool(str(tmp_path / "d"))[0] == []          # no lock → shipper never ran
 
-    def test_drain_consumes_once_and_never_creates_lock(self, tmp_path):
+    def test_drain_consumes_once_committed_and_never_creates_lock(self, tmp_path):
         d = str(tmp_path / "s")
         _write_spool(d, ["a", "b"])
-        assert ea.drain_spool(d) == ["a\n", "b\n"]
-        assert ea.drain_spool(d) == []
+        lines, commit = ea.drain_spool(d)
+        assert lines == ["a\n", "b\n"]
         assert not os.path.exists(os.path.join(d, "events.log"))
+        # Not committed (state save failed): the same lines come back, plus new ones.
+        with open(os.path.join(d, "events.log"), "a") as fh:
+            fh.write("c\n")
+        lines, commit = ea.drain_spool(d)
+        assert lines == ["a\n", "b\n", "c\n"]
+        commit()
+        assert ea.drain_spool(d)[0] == []
+
+    def test_state_save_failure_keeps_kills_for_next_tick(self, tmp_path):
+        d, store, sent = str(tmp_path / "s"), _MemStore(), []
+        _write_spool(d, [f"{T0} h earlyoom[1]: sending SIGTERM to process 7 uid 0 \"python3\": badness 1, VmRSS 1 MiB"])
+        ea.process_spool(T0, "b", lambda fn: None, sent.append, BACKOFF, RESET, spool_dir=d)   # save failed
+        assert sent == []
+        ea.process_spool(T0 + MIN, "b", store.update, lambda m: sent.append(m) or True, BACKOFF, RESET, spool_dir=d)
+        assert len(sent) == 1 and store.value["dms_sent"] == 1
+        assert ea.drain_spool(d)[0] == []
+
+    def test_send_exception_still_saves_state(self, tmp_path):
+        d, store = str(tmp_path / "s"), _MemStore()
+        _write_spool(d, [f"{T0} h earlyoom[1]: sending SIGTERM to process 7 uid 0 \"python3\": badness 1, VmRSS 1 MiB"])
+
+        def boom(_msg):
+            raise ConnectionError("slack timeout")
+        ea.process_spool(T0, "b", store.update, boom, BACKOFF, RESET, spool_dir=d)
+        assert store.value["dms_sent"] == 1 and store.value["pending_total"] == 0
+        assert ea.drain_spool(d)[0] == []
 
     def test_process_spool_end_to_end(self, tmp_path):
         d, store, sent = str(tmp_path / "s"), _MemStore(), []
@@ -285,4 +311,11 @@ class TestSpool:
         _write_spool(d, [f"{T0} h earlyoom[1]: sending SIGTERM to process 1 uid 0 \"x\": badness 1, VmRSS 1 MiB"])
         events = ea.process_spool(T0, "b", store.update, None, BACKOFF, RESET, spool_dir=d)
         assert len(events) == 1 and store.value is None
-        assert ea.drain_spool(d) == []
+        assert ea.drain_spool(d)[0] == []
+
+
+def test_process_and_box_names_cannot_inject_slack_markup():
+    st = ea.record_events(None, [ea.KillEvent(ts=T0, pid=1, name="<!channel>", signal="SIGTERM", rss_mib=1, avail_pct=2.0)], T0 + 1)
+    msg, _ = ea.next_message(st, T0 + 1, "box <http://x|y> *b*")
+    assert "<!channel>" not in msg and "&lt;!channel&gt;" in msg
+    assert "<http" not in msg and "*b*" not in msg

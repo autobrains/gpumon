@@ -133,7 +133,8 @@ AFTER=\$(runuser -u ${SVC_USER} -- git -C "\$REPO_DIR" rev-parse HEAD)
 if [ "\$BEFORE" = "\$AFTER" ]; then
     # Hourly host heal for earlyoom (install retry after an apt-lock miss, and
     # GPUMON_EARLYOOM tag/.env changes). No-op when nothing changed; never fatal.
-    bash "\$REPO_DIR/ensure_earlyoom.sh" || true
+    # Bounded: a dead apt mirror must not delay the container heal below.
+    timeout 240 bash "\$REPO_DIR/ensure_earlyoom.sh" || true
     # No repo change — but self-heal if the container was removed or stopped (e.g.
     # a co-tenant "docker system prune" on a shared box nuked it). Previously this
     # path just exited, so a pruned container stayed down until the next reboot.
@@ -285,7 +286,7 @@ runuser -u "${SVC_USER}" -- bash "${REPO_DIR}/ensure_env.sh"
 # section (like the aws CLI above) so sentinel'd boxes get it on their next
 # gpumon-update; gpumon-update.sh also re-runs it hourly. Idempotent, honours
 # the per-box GPUMON_EARLYOOM knob, and NEVER fails the install.
-bash "${REPO_DIR}/ensure_earlyoom.sh" || echo "[autoinstall] earlyoom setup failed (non-fatal)"
+timeout 240 bash "${REPO_DIR}/ensure_earlyoom.sh" || echo "[autoinstall] earlyoom setup failed or timed out (non-fatal)"
 
 # ── Early exit if already fully installed ────────────────────────────────────
 if [ -f "$SENTINEL" ]; then
@@ -408,8 +409,8 @@ docker ps --filter "name=gpumon" --format "  {{.Names}}  {{.Status}}"
 # Fresh install: the earlyoom attempt in the always-refreshed section above ran
 # before apt was unlocked/updated and may have missed — retry now, bypassing its
 # 6 h retry throttle. No-op if it already succeeded. Never fatal.
-GPUMON_EARLYOOM_RETRY_NOW=1 bash "${REPO_DIR}/ensure_earlyoom.sh" \
-    || echo "[autoinstall] earlyoom setup failed (non-fatal)"
+GPUMON_EARLYOOM_RETRY_NOW=1 timeout 240 bash "${REPO_DIR}/ensure_earlyoom.sh" \
+    || echo "[autoinstall] earlyoom setup failed or timed out (non-fatal)"
 
 echo "[autoinstall] Auto-update timer enabled (fires 5 min post-boot, then every 1 h)"
 echo "[autoinstall] Installation complete."

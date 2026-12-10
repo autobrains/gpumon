@@ -198,3 +198,14 @@ def test_retry_now_bypasses_install_throttle(host):
     res, calls = host(extra_env={"GPUMON_EARLYOOM_RETRY_NOW": "1"})
     assert any(c.startswith("apt-get") for c in calls)
     assert "systemctl restart earlyoom.service" in calls
+
+
+def test_override_with_quote_or_backslash_is_refused(host):
+    res, _ = host('GPUMON_EARLYOOM_ARGS=-m 5,3 --avoid "^x$"\n')
+    assert res.returncode == 0
+    assert "contains a double quote or backslash" in res.stdout
+    assert _earlyoom_args(host.root)[:4] == ["-r", "3600", "-m", "4,2"]
+    res, _ = host("GPUMON_EARLYOOM_ARGS=-m 5,3 --avoid ^a\\b$\n")
+    assert "contains a double quote or backslash" in res.stdout
+    res, _ = host("GPUMON_EARLYOOM_ARGS=-m 5,3\n")
+    assert _earlyoom_args(host.root) == ["-m", "5,3"]

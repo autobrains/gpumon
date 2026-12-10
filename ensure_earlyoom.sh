@@ -262,6 +262,13 @@ main() {
 
     local args
     args="$(env_file_value GPUMON_EARLYOOM_ARGS)"
+    # The value is written inside EARLYOOM_ARGS="..."; a quote or backslash would
+    # corrupt that file, so such an override is refused (defaults used instead).
+    case "$args" in
+        *'"'*|*\\*)
+            log "WARN: GPUMON_EARLYOOM_ARGS contains a double quote or backslash — ignored, using defaults"
+            args="" ;;
+    esac
     [ -n "$args" ] || args="$DEFAULT_EARLYOOM_ARGS"
     configure_earlyoom "$args" || return 0
     install_event_shipper || true
