@@ -157,7 +157,8 @@ Copy `.env.example` to `.env` in the repo directory before starting the containe
 | `GPUMON_SLACK_SECRET_REGION` | `eu-west-1` | Region where the Slack secret lives |
 | `GPUMON_SECRET_ID` | `AB/InstanceRole` | Secrets Manager secret for stop/terminate credentials |
 | `GPUMON_SECRET_REGION` | `eu-west-1` | Region where the stop-credential secret lives |
-| `DISK_ALERT_FREE_PCT` | `10` | DM employee when root disk free falls below this % |
+| `DISK_ALERT_FREE_PCT` | `10` | DM employee when free space on `/`, or on Docker's disk when that is a separate disk, falls below this % |
+| `HOSTMON_ROOT_PROBE` | `/hostfs/root-probe` | Path of the host file (bind-mounted read-only by the compose files) through which hostmon reads the host's `/` |
 | `MEMORY_ALERT_USED_PCT` | *off* | Legacy instantaneous RAM-used DM — **off by default** (memory alerting moved to Buffet). Set a % (e.g. `90`) to re-enable it |
 | `ALERT_COOLDOWN_HOURS` | `12` | Minimum hours between repeat disk/memory DMs |
 | `SHUTDOWN_ALERT_COOLDOWN_HOURS` | `4` | Minimum hours between repeat idle-shutdown DMs |
@@ -185,7 +186,8 @@ The `Employee` EC2 tag can be an email address (`user@company.com`) for exact lo
 | Event | Recipient | Cooldown |
 |-------|-----------|---------|
 | Alarm pilot light ON (instance idle, will stop) | Employee DM | 4 h |
-| Disk free < `DISK_ALERT_FREE_PCT` | Employee DM | 12 h |
+| Disk free < `DISK_ALERT_FREE_PCT` on `/` | Employee DM | 12 h |
+| Disk free < `DISK_ALERT_FREE_PCT` on Docker's disk (only when it is not `/`, e.g. `/data/docker`) | Employee DM | 12 h |
 | earlyoom stopped a process (RAM nearly full) | Employee DM | first kill at once; then one summary per 15 min → 1 h → 4 h (capped), reset after 24 h without kills |
 | ~~Memory used > `MEMORY_ALERT_USED_PCT`~~ | — | **Off by default** — sustained memory pressure is now alerted by Buffet from the `Host Memory Used Percent` metric. Re-enable with `MEMORY_ALERT_USED_PCT=90` |
 
@@ -226,6 +228,8 @@ Dimensions: `InstanceId`, `ImageId`, `InstanceType`, `InstanceTag`, `EmployeeTag
 |--------|------|
 | Host Disk Free Bytes | Bytes |
 | Host Disk Free Percent | Percent |
+
+The two disk metrics are the **host's `/`**. The container's own `/` is Docker's storage, which on a box with Docker's data-root on a data disk (`/data/docker`) is that disk, so hostmon reads `/` through `/etc/hostname`, bind-mounted read-only at `/hostfs/root-probe` (`/etc` is always on the root filesystem, and nothing else of the host is exposed). A container from an older compose file without the mount falls back to its own `/`. Buffet's EC2 root auto-grow and live disk bar read these metrics as `/`.
 | Host Memory Used Percent | Percent |
 | Host Top Memory Process Percent | Percent |
 | Host Top CPU Process Percent | Percent |

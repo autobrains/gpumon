@@ -12,5 +12,8 @@ services:
     oom_score_adj: -500
     volumes:
       - /tmp:/tmp
+      # One host file on the root filesystem, read-only: hostmon reads the host's
+      # "/" through it (the container's own "/" is Docker's storage).
+      - /etc/hostname:/hostfs/root-probe:ro
     env_file:
       - .env
