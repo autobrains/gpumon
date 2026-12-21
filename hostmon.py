@@ -10,6 +10,7 @@ from __future__ import annotations
 
 import os
 import time
+from dataclasses import dataclass
 from datetime import datetime
 from time import sleep
 
@@ -92,6 +93,68 @@ def _top_process_by_cpu() -> tuple[str, float]:
         except (psutil.NoSuchProcess, psutil.AccessDenied):
             pass
     return best_name, round(best_pct, 2)
+
+
+# A host file bind-mounted read-only into the container (docker-compose*.yml):
+# /etc/hostname, which is always on the root filesystem. statvfs on it reads the
+# host's "/" without exposing anything else of the host. The container's own "/"
+# is Docker's storage (overlay on the Docker data-root), which on boxes with a
+# data disk is /data, not "/": Buffet grew the wrong volume on that reading.
+ROOT_PROBE = os.getenv("HOSTMON_ROOT_PROBE", "/hostfs/root-probe")
+
+
+@dataclass(frozen=True)
+class DiskReading:
+    free_bytes: float
+    free_pct: float
+
+    @property
+    def free_gb(self) -> float:
+        return round(self.free_bytes / 1024 ** 3, 1)
+
+
+def disk_paths(probe: str = ROOT_PROBE) -> tuple[str, str | None]:
+    """(path for the host's "/", path for Docker's storage or None when it is the same disk).
+
+    Without the probe mount (a container from an older compose file) the
+    container's "/" is all there is, as before.
+    """
+    if not os.path.ismount(probe):
+        return "/", None
+    return probe, (None if same_filesystem(probe, "/") else "/")
+
+
+def same_filesystem(a: str, b: str) -> bool:
+    """Whether two paths are on one filesystem.
+
+    Not by st_dev: the container's "/" is an overlay with its own device number
+    even when Docker's storage sits on the host's root filesystem. The overlay
+    reports its upper filesystem's sizes, so equal block and inode totals mean
+    the same disk (Paul's box, 2026-12-21: both 48.3 GiB, st_dev different).
+    """
+    try:
+        x, y = os.statvfs(a), os.statvfs(b)
+    except OSError:
+        return False
+    return (x.f_frsize, x.f_blocks, x.f_files) == (y.f_frsize, y.f_blocks, y.f_files)
+
+
+def read_disk(path: str) -> DiskReading:
+    d = psutil.disk_usage(path)
+    return DiskReading(free_bytes=float(d.free), free_pct=round(100.0 - d.percent, 1))
+
+
+def disk_alerts(instance_name: str, root: DiskReading, docker: DiskReading | None, threshold_pct: float) -> list[tuple[str, str]]:
+    """(cooldown key, DM text) for each disk under the free-space threshold. Pure."""
+    out: list[tuple[str, str]] = []
+    if root.free_pct < threshold_pct:
+        out.append(("disk_alert", f":warning: Disk space low on *{instance_name}*: "
+                                  f"only {root.free_pct:.1f}% free on / ({root.free_gb} GB remaining)."))
+    if docker is not None and docker.free_pct < threshold_pct:
+        out.append(("docker_disk_alert", f":warning: Disk space low on *{instance_name}*: "
+                                         f"only {docker.free_pct:.1f}% free on Docker's disk, where images and "
+                                         f"containers live ({docker.free_gb} GB remaining)."))
+    return out
 
 
 def _push_metrics(
@@ -197,6 +260,9 @@ def main() -> None:
           f"team {team} page_employee={page_employee} "
           f"memory_dm={'off' if mem_alert_used_pct is None else f'>{mem_alert_used_pct}%'} "
           f"earlyoom_dm={earlyoom_dm}")
+    root_path, docker_path = disk_paths()
+    print(f"hostmon disk: / read at {root_path}"
+          + (f", Docker's disk at {docker_path}" if docker_path else " (Docker's storage is on the same disk)"))
 
     loop_count = 0
     while True:
@@ -221,10 +287,10 @@ def main() -> None:
         log_file = TMP_FILE_PREFIX + current_time.strftime("%Y-%m-%dT%H")
 
         try:
-            disk = psutil.disk_usage("/")
-            disk_free_bytes = float(disk.free)
-            disk_free_pct   = round(100.0 - disk.percent, 1)
-            disk_free_gb    = round(disk_free_bytes / 1024 ** 3, 1)
+            root_disk = read_disk(root_path)
+            docker_disk = read_disk(docker_path) if docker_path else None
+            disk_free_bytes = root_disk.free_bytes
+            disk_free_pct   = root_disk.free_pct
 
             mem_used_pct = round(psutil.virtual_memory().percent, 1)
 
@@ -245,12 +311,9 @@ def main() -> None:
 
             # ── Employee DM alerts (disk & memory only) ──────────────────────
             if dm_client:
-                if disk_free_pct < disk_alert_free_pct and try_record_alert("disk_alert", alert_cooldown_hours):
-                    dm_client.send_dm(
-                        emp_name,
-                        f":warning: Disk space low on *{instance_name}*: "
-                        f"only {disk_free_pct:.1f}% free ({disk_free_gb} GB remaining).",
-                    )
+                for key, text in disk_alerts(instance_name, root_disk, docker_disk, disk_alert_free_pct):
+                    if try_record_alert(key, alert_cooldown_hours):
+                        dm_client.send_dm(emp_name, text)
 
                 if (mem_alert_used_pct is not None and mem_used_pct > mem_alert_used_pct
                         and try_record_alert("memory_alert", alert_cooldown_hours)):
