@@ -8,6 +8,7 @@ import fcntl
 import glob
 import json
 import logging
+import math
 import os
 import subprocess
 import time
@@ -151,6 +152,36 @@ def get_per_core_cpu_utilization() -> list[float]:
 
 def calculate_average_core_utilization(cache: list[list[float]]) -> list[float]:
     return [sum(d) / len(d) if d else 0.0 for d in cache]
+
+
+# How much of the box must be working before we call it busy. The old rule was
+# `any(core > cpu_threshold)`, which does not scale with vCPU count: one pegged
+# core is 50% of a 2-vCPU box but ~2% of a 48-vCPU one, so on big (i.e. the most
+# expensive) instances a single stuck thread suppressed idle detection for ever.
+# Maor Grab's g4dn.12xlarge ran 19h53m at 0.0% GPU and 1.2% CPU for exactly this
+# reason. Requiring a FRACTION of cores keeps small boxes behaving as before —
+# at <= 1/fraction cores the rounded-up count is still 1 — and only changes the
+# many-core case the old rule got wrong.
+CPU_BUSY_CORE_FRACTION = float(os.getenv("GPUMON_CPU_BUSY_CORE_FRACTION", "0.10"))
+
+
+def cpu_cores_busy(
+    avg_cores: list[float],
+    cpu_threshold: float,
+    fraction: float | None = None,
+) -> bool:
+    """True when enough cores exceed `cpu_threshold` to call the instance busy.
+
+    `avg_cores` is per-core utilisation averaged over the CPU cache window.
+    Returns False for an empty list: no samples is not evidence of work, and
+    treating it as busy would stop every box from ever being reclaimed.
+    """
+    if not avg_cores:
+        return False
+    share = CPU_BUSY_CORE_FRACTION if fraction is None else fraction
+    needed = max(1, math.ceil(len(avg_cores) * share))
+    busy = sum(1 for u in avg_cores if u > cpu_threshold)
+    return busy >= needed
 
 
 # ── Crontab ───────────────────────────────────────────────────────────────────
