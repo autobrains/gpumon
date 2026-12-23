@@ -193,6 +193,30 @@ def test_ragged_window_uses_the_common_depth(mon_utils):
     assert mon_utils.cpu_cores_busy(cache, THRESHOLD) is True
 
 
+def test_ragged_cache_on_a_small_box_matches_the_original_rule(mon_utils):
+    """A late-joining core must not shrink the window the others are judged on.
+
+    Core 0 worked through 27 of 30 samples and has just gone quiet; core 7 has
+    only 3 samples, so the common depth collapses to 3. Trimming first would
+    judge core 0 on its last three idle samples and call the box idle, where
+    the original rule averages its own full history and calls it busy.
+    """
+    cache = [[100.0] * 27 + [0.5] * 3]
+    cache += [[0.5] * SAMPLES for _ in range(6)]
+    cache += [[0.5] * 3]
+    assert mon_utils.cpu_cores_busy(cache, THRESHOLD) is True
+
+
+def test_required_count_is_not_skewed_by_floating_point(mon_utils):
+    """100 cores at a 0.07 fraction needs 7, not 8.
+
+    `100 * 0.07` is 7.000000000000001 in binary floating point, so an unrounded
+    ceiling demands one core more than asked for.
+    """
+    assert mon_utils.cpu_cores_busy(steady(100, 7), THRESHOLD, fraction=0.07) is True
+    assert mon_utils.cpu_cores_busy(steady(100, 6), THRESHOLD, fraction=0.07) is False
+
+
 # ── configuration ────────────────────────────────────────────────────────────
 
 def test_fraction_is_overridable(mon_utils):

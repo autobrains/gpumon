@@ -223,16 +223,21 @@ def cpu_cores_busy(
     if not window:
         return False
     share = _resolve_busy_fraction(fraction, CPU_BUSY_CORE_FRACTION)
-    needed = max(1, math.ceil(len(window) * share))
-    depth = min(len(c) for c in window)
-    trimmed = [c[-depth:] for c in window]
+    # Round before the ceiling: 100 * 0.07 is 7.000000000000001 in binary
+    # floating point, which would silently demand 8 busy cores instead of 7.
+    needed = max(1, math.ceil(round(len(window) * share, 9)))
 
     if needed == 1:
-        # <= 1/fraction cores: byte-for-byte the pre-existing rule.
-        return any(sum(c) / len(c) > cpu_threshold for c in trimmed)
+        # <= 1/fraction cores: byte-for-byte the pre-existing rule, over each
+        # core's own full history. Trimming to a common depth first would
+        # change the verdict when one core joined late -- a core that worked
+        # through most of the window would be judged on its last few samples.
+        return any(sum(c) / len(c) > cpu_threshold for c in window)
 
+    depth = min(len(c) for c in window)
     nth_busiest = [
-        sorted(sample, reverse=True)[needed - 1] for sample in zip(*trimmed)
+        sorted(sample, reverse=True)[needed - 1]
+        for sample in zip(*(c[-depth:] for c in window))
     ]
     return sum(nth_busiest) / len(nth_busiest) > cpu_threshold
 
