@@ -162,26 +162,65 @@ def calculate_average_core_utilization(cache: list[list[float]]) -> list[float]:
 # reason. Requiring a FRACTION of cores keeps small boxes behaving as before —
 # at <= 1/fraction cores the rounded-up count is still 1 — and only changes the
 # many-core case the old rule got wrong.
-CPU_BUSY_CORE_FRACTION = float(os.getenv("GPUMON_CPU_BUSY_CORE_FRACTION", "0.10"))
+CPU_BUSY_CORE_FRACTION_DEFAULT = 0.10
+
+
+def _resolve_busy_fraction(
+    raw: str | float | None,
+    default: float = CPU_BUSY_CORE_FRACTION_DEFAULT,
+) -> float:
+    """Clamp a configured busy-core fraction to a usable value.
+
+    Anything unparseable, non-finite, or outside (0, 1] falls back to `default`
+    and logs. The fallback matters more than the number: an unvalidated value
+    either stops the monitor from starting (``"10%"``) or silently disables CPU
+    protection — ``10`` would demand 480 busy cores on a 48-vCPU box, and
+    ``nan``/``inf`` raise inside the monitor's try-block, which leaves
+    `cpu_util_tripped` False and fails OPEN on the shutdown path.
+    """
+    if raw is None:
+        return default
+    try:
+        value = float(raw)
+    except (TypeError, ValueError):
+        log.warning("CPU busy-core fraction %r is not a number; using %s", raw, default)
+        return default
+    if not math.isfinite(value) or not 0 < value <= 1:
+        log.warning("CPU busy-core fraction %r outside (0, 1]; using %s", raw, default)
+        return default
+    return value
+
+
+CPU_BUSY_CORE_FRACTION = _resolve_busy_fraction(os.getenv("GPUMON_CPU_BUSY_CORE_FRACTION"))
 
 
 def cpu_cores_busy(
-    avg_cores: list[float],
+    core_cache: list[list[float]],
     cpu_threshold: float,
     fraction: float | None = None,
 ) -> bool:
-    """True when enough cores exceed `cpu_threshold` to call the instance busy.
+    """True when enough cores are CONCURRENTLY busy to call the instance busy.
 
-    `avg_cores` is per-core utilisation averaged over the CPU cache window.
-    Returns False for an empty list: no samples is not evidence of work, and
-    treating it as busy would stop every box from ever being reclaimed.
+    `core_cache[i][j]` is core i at sample j. Cores are counted per sample and
+    that count is averaged over the window — deliberately not the other way
+    round. Averaging each core first smears a migrating workload: ten threads
+    rotating across 36 cores leave every one of them below the threshold, so an
+    instance at 21% CPU with ten cores busy at every instant would read as idle.
+
+    Returns False when there are no samples: no data is not evidence of work,
+    and treating it as busy would stop every box from ever being reclaimed.
     """
-    if not avg_cores:
+    window = [c for c in core_cache if c]
+    if not window:
         return False
-    share = CPU_BUSY_CORE_FRACTION if fraction is None else fraction
-    needed = max(1, math.ceil(len(avg_cores) * share))
-    busy = sum(1 for u in avg_cores if u > cpu_threshold)
-    return busy >= needed
+    share = _resolve_busy_fraction(fraction, CPU_BUSY_CORE_FRACTION)
+    needed = max(1, math.ceil(len(window) * share))
+    depth = min(len(c) for c in window)
+    counts = [
+        sum(1 for v in sample if v > cpu_threshold)
+        for sample in zip(*(c[-depth:] for c in window))
+    ]
+    return sum(counts) / len(counts) >= needed
 
 
 # ── Crontab ───────────────────────────────────────────────────────────────────

@@ -162,6 +162,7 @@ Copy `.env.example` to `.env` in the repo directory before starting the containe
 | `MEMORY_ALERT_USED_PCT` | *off* | Legacy instantaneous RAM-used DM — **off by default** (memory alerting moved to Buffet). Set a % (e.g. `90`) to re-enable it |
 | `ALERT_COOLDOWN_HOURS` | `12` | Minimum hours between repeat disk/memory DMs |
 | `SHUTDOWN_ALERT_COOLDOWN_HOURS` | `4` | Minimum hours between repeat idle-shutdown DMs |
+| `GPUMON_CPU_BUSY_CORE_FRACTION` | `0.10` | Share of cores that must exceed the policy's `cpu_threshold` at the same time before the box counts as CPU-busy (rounded up, minimum 1 core). Boxes with 10 or fewer cores are unaffected; a 48-vCPU box needs 5. Values outside (0, 1] are ignored with a warning and the default is used |
 | `GPUMON_EARLYOOM` | `on` | `off` = don't run earlyoom on this box (the `GPUMON_EARLYOOM` EC2 tag wins if set). Read on the host by `ensure_earlyoom.sh` |
 | `GPUMON_EARLYOOM_ARGS` | *see below* | Replace the default earlyoom arguments for this box (no double quotes) |
 | `GPUMON_EARLYOOM_DM` | `on` | `off` = log earlyoom kills in the container log only, no owner DM |
