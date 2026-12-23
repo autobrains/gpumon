@@ -7,10 +7,13 @@ down. gpumon's own metrics showed why: `CPU Utilization Low Tripped` was stuck a
 `any(u > cpu_threshold for u in avg_cores)`, treats one busy core as a busy box,
 which does not scale: the more vCPUs, the smaller the share one core represents.
 
-The counting order matters as much as the threshold. Counting cores per sample
-and averaging that count catches a workload that migrates between cores;
-averaging each core first and then counting does not — see
-test_migrating_workload_is_busy, which is the regression that drove this design.
+How the window is reduced matters as much as the threshold, and two earlier
+attempts got it wrong. Averaging each core first and then counting smears a
+migrating workload (test_migrating_workload_is_busy). Averaging the per-sample
+COUNT of busy cores instead is brittle at the boundary, because it compares a
+mean against an integer (test_small_box_with_a_momentary_dip_is_busy,
+test_required_cores_missing_one_sample_is_busy). The rule here tracks the
+utilisation of the Nth-busiest core in each sample and averages that.
 """
 from __future__ import annotations
 
@@ -100,6 +103,49 @@ def test_brief_spike_is_not_busy(mon_utils):
     """A box idle for all but 2 of 30 samples is idle — the window is averaged."""
     cache = [[100.0 if s < 2 else 0.5 for s in range(SAMPLES)] for _ in range(48)]
     assert mon_utils.cpu_cores_busy(cache, THRESHOLD) is False
+
+
+def test_small_box_with_a_momentary_dip_is_busy(mon_utils):
+    """An 8-vCPU box with one core saturated 29 of 30 samples is busy.
+
+    Regression: comparing the AVERAGED count of busy cores against an integer
+    needs uninterrupted activity at the boundary. One core busy 29/30 samples
+    averages 0.97 against the 1 required and read idle, breaking the promise
+    that boxes this small behave exactly as they did before.
+    """
+    cache = [[100.0 if s < 29 else 0.5 for s in range(SAMPLES)]]
+    cache += [[0.5] * SAMPLES for _ in range(7)]
+    assert mon_utils.cpu_cores_busy(cache, THRESHOLD) is True
+
+
+def test_required_cores_missing_one_sample_is_busy(mon_utils):
+    """Five saturated cores stay busy when one of them dips for one sample.
+
+    Regression: the averaged count came to 4.97 against the 5 required.
+    """
+    cache = [[100.0] * SAMPLES for _ in range(4)]
+    cache += [[0.5 if s == 7 else 100.0 for s in range(SAMPLES)]]
+    cache += [[0.5] * SAMPLES for _ in range(43)]
+    assert mon_utils.cpu_cores_busy(cache, THRESHOLD) is True
+
+
+def test_short_burst_across_all_cores_is_not_busy(mon_utils):
+    """All 48 cores at 25% for 4 of 30 samples is idle, as it is on main.
+
+    Regression in the other direction: the averaged count reached 6.4 against
+    the 5 required and called a mostly-idle box busy, so the change was not the
+    one-way relaxation it was described as.
+    """
+    cache = [[25.0 if s < 4 else 0.0 for s in range(SAMPLES)] for _ in range(48)]
+    assert mon_utils.cpu_cores_busy(cache, THRESHOLD) is False
+
+
+def test_single_core_requirement_matches_the_original_rule(mon_utils):
+    """Where one busy core is enough, the verdict IS the original any() rule."""
+    for cache in (steady(8, 1), steady(8, 0), steady(10, 1),
+                  [[100.0 if s < 29 else 0.5 for s in range(SAMPLES)]] + [[0.5] * SAMPLES for _ in range(7)]):
+        expected = any(sum(c) / len(c) > THRESHOLD for c in cache)
+        assert mon_utils.cpu_cores_busy(cache, THRESHOLD) is expected
 
 
 # ── small boxes keep the old behaviour exactly ───────────────────────────────

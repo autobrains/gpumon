@@ -201,11 +201,20 @@ def cpu_cores_busy(
 ) -> bool:
     """True when enough cores are CONCURRENTLY busy to call the instance busy.
 
-    `core_cache[i][j]` is core i at sample j. Cores are counted per sample and
-    that count is averaged over the window — deliberately not the other way
-    round. Averaging each core first smears a migrating workload: ten threads
-    rotating across 36 cores leave every one of them below the threshold, so an
-    instance at 21% CPU with ten cores busy at every instant would read as idle.
+    `core_cache[i][j]` is core i at sample j.
+
+    Boxes small enough to need only one busy core keep the original rule
+    unchanged. Above that, the measure is the utilisation of the Nth-busiest
+    core in each sample, averaged over the window, against `cpu_threshold`.
+
+    Two earlier attempts got this wrong and both are pinned by tests. Averaging
+    each core first and then counting smears a migrating workload: ten threads
+    rotating across 36 cores leave every core under the threshold, so a box at
+    21% CPU reads idle. Averaging the per-sample COUNT of busy cores instead is
+    brittle at the boundary, because it compares a mean against an integer:
+    five saturated cores that miss one sample in thirty average 4.97 and fall
+    short of the 5 required. Tracking the Nth-busiest core's utilisation
+    degrades smoothly and still ignores work that never occupies N cores.
 
     Returns False when there are no samples: no data is not evidence of work,
     and treating it as busy would stop every box from ever being reclaimed.
@@ -216,11 +225,16 @@ def cpu_cores_busy(
     share = _resolve_busy_fraction(fraction, CPU_BUSY_CORE_FRACTION)
     needed = max(1, math.ceil(len(window) * share))
     depth = min(len(c) for c in window)
-    counts = [
-        sum(1 for v in sample if v > cpu_threshold)
-        for sample in zip(*(c[-depth:] for c in window))
+    trimmed = [c[-depth:] for c in window]
+
+    if needed == 1:
+        # <= 1/fraction cores: byte-for-byte the pre-existing rule.
+        return any(sum(c) / len(c) > cpu_threshold for c in trimmed)
+
+    nth_busiest = [
+        sorted(sample, reverse=True)[needed - 1] for sample in zip(*trimmed)
     ]
-    return sum(counts) / len(counts) >= needed
+    return sum(nth_busiest) / len(nth_busiest) > cpu_threshold
 
 
 # ── Crontab ───────────────────────────────────────────────────────────────────
