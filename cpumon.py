@@ -13,8 +13,8 @@ import psutil
 
 from mon_utils import (
     build_slack_dm_client,
-    calculate_average_core_utilization,
     cleanup_old_logs,
+    cpu_cores_busy,
     create_tag,
     fetch_instance_metadata,
     get_instance_tags,
@@ -165,8 +165,7 @@ def main() -> None:
             for i, v in enumerate(per_core):
                 core_cache[i].append(v)
             core_cache = [d[-int(CACHE_DURATION / SLEEP_INTERVAL):] for d in core_cache]
-            avg_cores = calculate_average_core_utilization(core_cache)
-            if any(u > cpu_threshold for u in avg_cores):
+            if cpu_cores_busy(core_cache, cpu_threshold):
                 cpu_util_tripped = True
         except Exception as exc:
             print(f"CPU utilization error: {exc}")

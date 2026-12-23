@@ -8,6 +8,7 @@ import fcntl
 import glob
 import json
 import logging
+import math
 import os
 import subprocess
 import time
@@ -151,6 +152,94 @@ def get_per_core_cpu_utilization() -> list[float]:
 
 def calculate_average_core_utilization(cache: list[list[float]]) -> list[float]:
     return [sum(d) / len(d) if d else 0.0 for d in cache]
+
+
+# How much of the box must be working before we call it busy. The old rule was
+# `any(core > cpu_threshold)`, which does not scale with vCPU count: one pegged
+# core is 50% of a 2-vCPU box but ~2% of a 48-vCPU one, so on big (i.e. the most
+# expensive) instances a single stuck thread suppressed idle detection for ever.
+# Maor Grab's g4dn.12xlarge ran 19h53m at 0.0% GPU and 1.2% CPU for exactly this
+# reason. Requiring a FRACTION of cores keeps small boxes behaving as before —
+# at <= 1/fraction cores the rounded-up count is still 1 — and only changes the
+# many-core case the old rule got wrong.
+CPU_BUSY_CORE_FRACTION_DEFAULT = 0.10
+
+
+def _resolve_busy_fraction(
+    raw: str | float | None,
+    default: float = CPU_BUSY_CORE_FRACTION_DEFAULT,
+) -> float:
+    """Clamp a configured busy-core fraction to a usable value.
+
+    Anything unparseable, non-finite, or outside (0, 1] falls back to `default`
+    and logs. The fallback matters more than the number: an unvalidated value
+    either stops the monitor from starting (``"10%"``) or silently disables CPU
+    protection — ``10`` would demand 480 busy cores on a 48-vCPU box, and
+    ``nan``/``inf`` raise inside the monitor's try-block, which leaves
+    `cpu_util_tripped` False and fails OPEN on the shutdown path.
+    """
+    if raw is None:
+        return default
+    try:
+        value = float(raw)
+    except (TypeError, ValueError):
+        log.warning("CPU busy-core fraction %r is not a number; using %s", raw, default)
+        return default
+    if not math.isfinite(value) or not 0 < value <= 1:
+        log.warning("CPU busy-core fraction %r outside (0, 1]; using %s", raw, default)
+        return default
+    return value
+
+
+CPU_BUSY_CORE_FRACTION = _resolve_busy_fraction(os.getenv("GPUMON_CPU_BUSY_CORE_FRACTION"))
+
+
+def cpu_cores_busy(
+    core_cache: list[list[float]],
+    cpu_threshold: float,
+    fraction: float | None = None,
+) -> bool:
+    """True when enough cores are CONCURRENTLY busy to call the instance busy.
+
+    `core_cache[i][j]` is core i at sample j.
+
+    Boxes small enough to need only one busy core keep the original rule
+    unchanged. Above that, the measure is the utilisation of the Nth-busiest
+    core in each sample, averaged over the window, against `cpu_threshold`.
+
+    Two earlier attempts got this wrong and both are pinned by tests. Averaging
+    each core first and then counting smears a migrating workload: ten threads
+    rotating across 36 cores leave every core under the threshold, so a box at
+    21% CPU reads idle. Averaging the per-sample COUNT of busy cores instead is
+    brittle at the boundary, because it compares a mean against an integer:
+    five saturated cores that miss one sample in thirty average 4.97 and fall
+    short of the 5 required. Tracking the Nth-busiest core's utilisation
+    degrades smoothly and still ignores work that never occupies N cores.
+
+    Returns False when there are no samples: no data is not evidence of work,
+    and treating it as busy would stop every box from ever being reclaimed.
+    """
+    window = [c for c in core_cache if c]
+    if not window:
+        return False
+    share = _resolve_busy_fraction(fraction, CPU_BUSY_CORE_FRACTION)
+    # Round before the ceiling: 100 * 0.07 is 7.000000000000001 in binary
+    # floating point, which would silently demand 8 busy cores instead of 7.
+    needed = max(1, math.ceil(round(len(window) * share, 9)))
+
+    if needed == 1:
+        # <= 1/fraction cores: byte-for-byte the pre-existing rule, over each
+        # core's own full history. Trimming to a common depth first would
+        # change the verdict when one core joined late -- a core that worked
+        # through most of the window would be judged on its last few samples.
+        return any(sum(c) / len(c) > cpu_threshold for c in window)
+
+    depth = min(len(c) for c in window)
+    nth_busiest = [
+        sorted(sample, reverse=True)[needed - 1]
+        for sample in zip(*(c[-depth:] for c in window))
+    ]
+    return sum(nth_busiest) / len(nth_busiest) > cpu_threshold
 
 
 # ── Crontab ───────────────────────────────────────────────────────────────────
